@@ -1012,6 +1012,7 @@ def visualize_gpu_features(
     debug: AnalysisDebug | None = None,
     *,
     up: tuple[float, float, float] | None = None,
+    show_keep_out: bool = False,
     deflection: float = 0.5,
     window_size: tuple[int, int] = (1400, 900),
     screenshot: str | None = None,
@@ -1039,6 +1040,10 @@ def visualize_gpu_features(
         the **input coordinate frame**.  Defaults to
         ``debug.detected_up_axis_original`` when *debug* is available,
         otherwise ``(0, 0, 1)`` (Z-up).
+    show_keep_out:
+        Render the keep-out solid as a semi-transparent green envelope.
+        Defaults to ``False`` — the keep-out is hidden by default because
+        it can obscure the die face and holes for most inspection tasks.
     deflection:
         Linear deflection in mm for BRep → triangle mesh tessellation.
         Smaller values = finer mesh; 0.2–0.5 is usually sufficient.
@@ -1068,7 +1073,7 @@ def visualize_gpu_features(
     Feature        Colour     Notes
     =============  =========  ===========================================
     Assembly       light grey semi-transparent background (optional)
-    Keep-out zone  green      semi-transparent envelope
+    Keep-out zone  green      semi-transparent envelope (opt-in)
     Die face       red        highlighted with dark-red edges
     Screw holes    blue       per-hole cylinder
     Pin holes      orange+    one shade per diameter cluster
@@ -1195,21 +1200,22 @@ def visualize_gpu_features(
                 smooth_shading=True,
             )
 
-    # ── 2. Keep-out solid (green, semi-transparent) ───────────────────────────
-    LOGGER.info("visualize: tessellating keep-out solid …")
-    ko_pv = _to_pv(features.keep_out_solid)
-    if ko_pv is not None:
-        pl.add_mesh(
-            ko_pv,
-            color="#22cc44",
-            opacity=0.22,
-            name="keep_out",
-            show_edges=False,
-            smooth_shading=True,
-        )
-        legend_entries.append(["Keep-out zone", "#22cc44"])
-        label_pts.append(_bounds_center(ko_pv.bounds))
-        label_texts.append("Keep-out")
+    # ── 2. Keep-out solid (green, semi-transparent, optional) ────────────────
+    if show_keep_out:
+        LOGGER.info("visualize: tessellating keep-out solid …")
+        ko_pv = _to_pv(features.keep_out_solid)
+        if ko_pv is not None:
+            pl.add_mesh(
+                ko_pv,
+                color="#22cc44",
+                opacity=0.22,
+                name="keep_out",
+                show_edges=False,
+                smooth_shading=True,
+            )
+            legend_entries.append(["Keep-out zone", "#22cc44"])
+            label_pts.append(_bounds_center(ko_pv.bounds))
+            label_texts.append("Keep-out")
 
     # ── 3. Die face (red, with darker wire-frame edges) ───────────────────────
     LOGGER.info("visualize: tessellating die face …")
@@ -1259,27 +1265,23 @@ def visualize_gpu_features(
             f"{len(features.screw_holes)} screws\n∅{d_scr:.1f} mm"
         )
 
-    # ── 5. Pin holes (orange tones, one shade per diameter cluster) ────────────
+    # ── 5. Pin holes (uniform orange) ─────────────────────────────────────────
+    _PIN_COLOR = "#ff8800"
     if features.pin_holes:
         LOGGER.info(
             "visualize: rendering %d pin-hole cylinders …",
             len(features.pin_holes),
         )
-        _pin_palette = ["#ff8800", "#ff55cc", "#00aaee", "#ff3300"]
-        pin_diams    = sorted({h.diameter for h in features.pin_holes})
-        _d2col       = {d: _pin_palette[i % len(_pin_palette)]
-                        for i, d in enumerate(pin_diams)}
         for i, h in enumerate(features.pin_holes):
             pl.add_mesh(
                 _hole_cyl(h),
-                color=_d2col[h.diameter],
+                color=_PIN_COLOR,
                 opacity=0.70,
                 name=f"pin_{i}",
                 smooth_shading=True,
                 show_edges=False,
             )
-        for d in pin_diams:
-            legend_entries.append([f"Pin holes  ∅{d:.1f} mm", _d2col[d]])
+        legend_entries.append(["Pin holes", _PIN_COLOR])
         lat_c, h_lo, h_hi = _hole_stats(features.pin_holes)
         pin_ctr = (lat_c + (h_lo + h_hi) * 0.5 * up_arr).tolist()
         label_pts.append(pin_ctr)
