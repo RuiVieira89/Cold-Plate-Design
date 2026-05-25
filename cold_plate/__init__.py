@@ -1,0 +1,1 @@
+"""Cold-plate automation pipeline."""

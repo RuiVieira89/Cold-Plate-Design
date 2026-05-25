@@ -1,0 +1,98 @@
+# === C++ / Compilation ===
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Executables (Add your specific executable names here if they don't have extensions)
+eval_tool
+*.exe
+*.out
+*.app
+
+# === CMake ===
+# This is the most important part for your Mac/Ubuntu sync
+build/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.env
+.venv
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.cache
+nosetests.xml
+coverage.xml
+*.prototxt
+*.pickle
+
+# === IDEs & OS Specific ===
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# VS Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# CLion / JetBrains
+.idea/
+
+# Ubuntu/Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+
+*.log
+*.docx#
+*.odt#
+
+.vscode
+
+activate_env.sh
+
+data/CAD_generated
+
+.DS_Store
+
+*.stp
+*.pdf
+*.PDF
