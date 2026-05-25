@@ -112,6 +112,7 @@ class DieCandidate:
     area: float
     centroid_xy: tuple[float, float]
     centrality_score: float
+    fill_score: float      # area / (face_bbox_w × face_bbox_h); low for ring-shaped faces
     aspect_ratio: float
     score: float
 
@@ -260,7 +261,8 @@ def find_die_candidates(
     Scoring:
       centrality_score = 1 − clamp(dist_from_xy_centre / half_diag_xy, 0, 1)
       z_score          = clamp((z − z_min) / (z_max − z_min), 0, 1)
-      score            = 0.6·centrality_score + 0.4·z_score
+      fill_score       = clamp(face_area / (face_bbox_w × face_bbox_h), 0, 1)
+      score            = 0.3·centrality_score + 0.4·z_score + 0.3·fill_score
     """
     xmin, ymin, zmin, xmax, ymax, zmax = aabb
     cx = (xmin + xmax) / 2.0
@@ -307,6 +309,11 @@ def find_die_candidates(
         dist = math.hypot(cog.X() - cx, cog.Y() - cy)
         centrality = 1.0 - min(dist / half_diag, 1.0)
 
+        # fill_score: fraction of the face bounding-box area that is actual
+        # face material.  A solid die face ≈ 1.0; a stiffener ring ≈ 0.2–0.4.
+        bbox_area = fw * fh
+        fill = min(area / max(bbox_area, 1e-6), 1.0)
+
         raw.append(
             DieCandidate(
                 face=face,
@@ -314,6 +321,7 @@ def find_die_candidates(
                 area=area,
                 centroid_xy=(cog.X(), cog.Y()),
                 centrality_score=centrality,
+                fill_score=fill,
                 aspect_ratio=aspect,
                 score=0.0,
             )
@@ -333,16 +341,16 @@ def find_die_candidates(
 
     for c in raw:
         z_sc    = min((c.z - z_min_c) / z_range, 1.0)
-        c.score = 0.6 * c.centrality_score + 0.4 * z_sc
+        c.score = 0.3 * c.centrality_score + 0.4 * z_sc + 0.3 * c.fill_score
 
     raw.sort(key=lambda c: c.score, reverse=True)
     top = raw[:_MAX_DIE_CANDS]
 
     LOGGER.info(
         "Top die candidate: z=%.3f mm  area=%.1f mm²  score=%.3f  "
-        "centrality=%.3f  aspect=%.2f",
+        "centrality=%.3f  fill=%.3f  aspect=%.2f",
         top[0].z, top[0].area, top[0].score,
-        top[0].centrality_score, top[0].aspect_ratio,
+        top[0].centrality_score, top[0].fill_score, top[0].aspect_ratio,
     )
     return top
 
@@ -978,6 +986,7 @@ def analyze_gpu(
                 area=dc.area,
                 centroid_xy=(p_inp.X(), p_inp.Y()),
                 centrality_score=dc.centrality_score,
+                fill_score=dc.fill_score,
                 aspect_ratio=dc.aspect_ratio,
                 score=dc.score,
             )

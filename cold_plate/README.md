@@ -273,11 +273,12 @@ class DieCandidate:
     area: float                      # face area (mm²)
     centroid_xy: tuple[float, float] # (X, Y) of centroid (input frame)
     centrality_score: float          # 0–1; 1 = perfectly centred
+    fill_score: float                # area / (bbox_w × bbox_h); 1 = solid face, ~0.2 = ring/frame
     aspect_ratio: float              # long / short side of face bounding box
     score: float                     # composite score (higher = more likely die)
 ```
 
-`score = 0.6 × centrality_score + 0.4 × z_score`
+`score = 0.3 × centrality_score + 0.4 × z_score + 0.3 × fill_score`
 
 Rank 0 (`die_candidates[0]`) is the face selected as the die top.
 
@@ -437,8 +438,9 @@ faces with:
 
 | Component | Weight | Meaning |
 |---|---|---|
-| `centrality_score` | 0.6 | `1 − dist_from_XY_centre / half_diag_XY` — favours faces near the centre of the module footprint |
+| `centrality_score` | 0.3 | `1 − dist_from_XY_centre / half_diag_XY` — favours faces near the centre of the module footprint |
 | `z_score` | 0.4 | `(z − z_min) / (z_max − z_min)` — favours faces higher up |
+| `fill_score` | 0.3 | `face_area / (bbox_w × bbox_h)` — favours solid faces; penalises stiffener rings whose hollow centre inflates the bounding box |
 
 The top 5 are returned; rank 0 is used as the die face.
 
