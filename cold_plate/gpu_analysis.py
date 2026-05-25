@@ -1003,6 +1003,388 @@ def analyze_gpu(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  3-D interactive visualizer  (requires PyVista; optional dependency)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def visualize_gpu_features(
+    features: GPUFeatures,
+    shape: Union[TopoDS_Shape, str, None] = None,
+    debug: AnalysisDebug | None = None,
+    *,
+    up: tuple[float, float, float] | None = None,
+    deflection: float = 0.5,
+    window_size: tuple[int, int] = (1400, 900),
+    screenshot: str | None = None,
+    off_screen: bool = False,
+) -> "pv.Plotter":  # type: ignore[name-defined]
+    """Display GPU module features in an interactive 3-D PyVista window.
+
+    The plotter is fully interactive — rotate with left-drag, zoom with scroll,
+    pan with middle-drag.  The window title bar shows keyboard shortcuts.
+
+    Parameters
+    ----------
+    features:
+        Result of :func:`analyze_gpu`.
+    shape:
+        Optional original assembly shape **or** path to the STEP file.
+        When supplied the assembly is rendered as a translucent grey
+        background mesh providing spatial context.
+    debug:
+        Optional :class:`AnalysisDebug` returned by
+        ``analyze_gpu(debug=True)``.  Used to auto-detect the up-axis
+        direction when *up* is not provided explicitly.
+    up:
+        Override the up-direction unit vector ``(ux, uy, uz)`` expressed in
+        the **input coordinate frame**.  Defaults to
+        ``debug.detected_up_axis_original`` when *debug* is available,
+        otherwise ``(0, 0, 1)`` (Z-up).
+    deflection:
+        Linear deflection in mm for BRep → triangle mesh tessellation.
+        Smaller values = finer mesh; 0.2–0.5 is usually sufficient.
+    window_size:
+        ``(width, height)`` of the render window in pixels.
+    screenshot:
+        If given, write a PNG screenshot to this path before returning.
+    off_screen:
+        Render without showing a window.  Useful for batch screenshot
+        generation or CI.
+
+    Returns
+    -------
+    pv.Plotter
+        The active plotter (already shown / screenshot saved).
+
+    Raises
+    ------
+    ImportError
+        When PyVista is not installed in the current environment.
+
+    Notes
+    -----
+    Colour key
+
+    =============  =========  ===========================================
+    Feature        Colour     Notes
+    =============  =========  ===========================================
+    Assembly       light grey semi-transparent background (optional)
+    Keep-out zone  green      semi-transparent envelope
+    Die face       red        highlighted with dark-red edges
+    Screw holes    blue       per-hole cylinder
+    Pin holes      orange+    one shade per diameter cluster
+    Mounting plane yellow     disc at the lowest hole-bottom level
+    =============  =========  ===========================================
+    """
+    # ── lazy PyVista import ───────────────────────────────────────────────────
+    try:
+        import pyvista as pv
+    except ImportError as exc:
+        raise ImportError(
+            "PyVista is required for visualization:\n"
+            "  conda install -c conda-forge pyvista"
+        ) from exc
+
+    from OCC.Core.BRepMesh import BRepMesh_IncrementalMesh
+    from OCC.Core.TopLoc import TopLoc_Location
+
+    # ── up-direction (unit vector in input frame) ─────────────────────────────
+    if up is not None:
+        up_arr = np.asarray(up, dtype=np.float64)
+    elif debug is not None:
+        up_arr = np.asarray(debug.detected_up_axis_original, dtype=np.float64)
+    else:
+        up_arr = np.array([0.0, 0.0, 1.0])
+    up_arr = up_arr / np.linalg.norm(up_arr)
+
+    # ── OCC shape → PyVista PolyData ──────────────────────────────────────────
+    def _to_pv(
+        occ_shape: TopoDS_Shape,
+        defl: float = deflection,
+    ) -> "pv.PolyData | None":
+        BRepMesh_IncrementalMesh(occ_shape, defl, False, 0.5, True).Perform()
+        verts: list[list[float]] = []
+        face_cells: list[int] = []
+        exp = TopExp_Explorer(occ_shape, TopAbs_FACE)
+        while exp.More():
+            face = topods.Face(exp.Current())
+            loc  = TopLoc_Location()
+            tri  = BRep_Tool.Triangulation(face, loc)
+            if tri is None:
+                exp.Next()
+                continue
+            trsf_loc = loc.Transformation()
+            base = len(verts)
+            for i in range(1, tri.NbNodes() + 1):
+                p = tri.Node(i).Transformed(trsf_loc)
+                verts.append([p.X(), p.Y(), p.Z()])
+            rev = face.Orientation() == TopAbs_REVERSED
+            for i in range(1, tri.NbTriangles() + 1):
+                n1, n2, n3 = tri.Triangle(i).Get()
+                if rev:
+                    n2, n3 = n3, n2
+                face_cells.extend([3, base + n1 - 1, base + n2 - 1, base + n3 - 1])
+            exp.Next()
+        if not verts:
+            return None
+        return pv.PolyData(
+            np.array(verts, dtype=np.float32),
+            np.array(face_cells, dtype=np.int32),
+        )
+
+    # ── Hole → capped cylinder PolyData ──────────────────────────────────────
+    def _hole_cyl(hole: Hole) -> "pv.PolyData":
+        top_3d = np.array([hole.x, hole.y, hole.axis_z_top])
+        bot_3d = top_3d - max(hole.depth, 0.1) * up_arr
+        center = (top_3d + bot_3d) * 0.5
+        return pv.Cylinder(
+            center=center.tolist(),
+            direction=up_arr.tolist(),
+            radius=hole.diameter * 0.5,
+            height=max(hole.depth, 0.1),
+            resolution=32,
+            capping=True,
+        )
+
+    # ── lateral centroid + height range of a list of holes ───────────────────
+    def _hole_stats(
+        holes: list[Hole],
+    ) -> tuple[np.ndarray, float, float]:
+        """(lateral_centroid_3d, height_min, height_max) along up_arr."""
+        pts     = np.array([[h.x, h.y, h.axis_z_top] for h in holes])
+        heights = pts @ up_arr
+        lateral = pts - heights[:, None] * up_arr
+        return lateral.mean(axis=0), float(heights.min()), float(heights.max())
+
+    # ── mesh bounds helper → centre point ────────────────────────────────────
+    def _bounds_center(bounds: tuple) -> list[float]:
+        """Convert PyVista bounds (xmin,xmax,ymin,ymax,zmin,zmax) to center."""
+        return [
+            (bounds[0] + bounds[1]) / 2,
+            (bounds[2] + bounds[3]) / 2,
+            (bounds[4] + bounds[5]) / 2,
+        ]
+
+    # ═════════════════════════════════════════════════════════════════════════
+    #  Build scene
+    # ═════════════════════════════════════════════════════════════════════════
+    pl = pv.Plotter(
+        window_size=list(window_size),
+        off_screen=off_screen,
+        title="GPU Module — Cold-Plate Feature Inspector",
+    )
+    pl.set_background("white")
+
+    legend_entries: list[list[str]] = []
+    label_pts:  list[list[float]] = []
+    label_texts: list[str]        = []
+
+    # ── 1. Assembly background (optional) ────────────────────────────────────
+    if shape is not None:
+        if isinstance(shape, str):
+            LOGGER.info("visualize: loading assembly from %s", shape)
+            shape = read_step_single(shape)
+        LOGGER.info("visualize: tessellating assembly …")
+        assy_pv = _to_pv(shape, defl=max(deflection * 2.0, 1.0))
+        if assy_pv is not None:
+            pl.add_mesh(
+                assy_pv,
+                color="lightgray",
+                opacity=0.12,
+                name="assembly",
+                show_edges=False,
+                smooth_shading=True,
+            )
+
+    # ── 2. Keep-out solid (green, semi-transparent) ───────────────────────────
+    LOGGER.info("visualize: tessellating keep-out solid …")
+    ko_pv = _to_pv(features.keep_out_solid)
+    if ko_pv is not None:
+        pl.add_mesh(
+            ko_pv,
+            color="#22cc44",
+            opacity=0.22,
+            name="keep_out",
+            show_edges=False,
+            smooth_shading=True,
+        )
+        legend_entries.append(["Keep-out zone", "#22cc44"])
+        label_pts.append(_bounds_center(ko_pv.bounds))
+        label_texts.append("Keep-out")
+
+    # ── 3. Die face (red, with darker wire-frame edges) ───────────────────────
+    LOGGER.info("visualize: tessellating die face …")
+    die_pv = _to_pv(features.die_face, defl=max(deflection * 0.3, 0.05))
+    if die_pv is not None:
+        pl.add_mesh(
+            die_pv,
+            color="#dd2222",
+            opacity=0.95,
+            name="die_face",
+            show_edges=True,
+            edge_color="#660000",
+            line_width=1.5,
+            smooth_shading=True,
+        )
+        legend_entries.append(["Die face", "#dd2222"])
+        # Size label: two largest extents of the die mesh AABB
+        b = die_pv.bounds
+        extents = sorted([b[1]-b[0], b[3]-b[2], b[5]-b[4]])
+        die_label = f"Die  {extents[-1]:.1f} × {extents[-2]:.1f} mm"
+        label_pts.append(_bounds_center(b))
+        label_texts.append(die_label)
+    else:
+        LOGGER.warning("visualize: die face tessellation produced no triangles")
+
+    # ── 4. Screw holes (blue cylinders) ──────────────────────────────────────
+    if features.screw_holes:
+        LOGGER.info(
+            "visualize: rendering %d screw-hole cylinders …",
+            len(features.screw_holes),
+        )
+        for i, h in enumerate(features.screw_holes):
+            pl.add_mesh(
+                _hole_cyl(h),
+                color="#2255dd",
+                opacity=0.80,
+                name=f"screw_{i}",
+                smooth_shading=True,
+                show_edges=False,
+            )
+        d_scr = features.screw_holes[0].diameter
+        legend_entries.append([f"Screw holes  ∅{d_scr:.1f} mm", "#2255dd"])
+        lat_c, h_lo, h_hi = _hole_stats(features.screw_holes)
+        sc_ctr = (lat_c + (h_lo + h_hi) * 0.5 * up_arr).tolist()
+        label_pts.append(sc_ctr)
+        label_texts.append(
+            f"{len(features.screw_holes)} screws\n∅{d_scr:.1f} mm"
+        )
+
+    # ── 5. Pin holes (orange tones, one shade per diameter cluster) ────────────
+    if features.pin_holes:
+        LOGGER.info(
+            "visualize: rendering %d pin-hole cylinders …",
+            len(features.pin_holes),
+        )
+        _pin_palette = ["#ff8800", "#ff55cc", "#00aaee", "#ff3300"]
+        pin_diams    = sorted({h.diameter for h in features.pin_holes})
+        _d2col       = {d: _pin_palette[i % len(_pin_palette)]
+                        for i, d in enumerate(pin_diams)}
+        for i, h in enumerate(features.pin_holes):
+            pl.add_mesh(
+                _hole_cyl(h),
+                color=_d2col[h.diameter],
+                opacity=0.70,
+                name=f"pin_{i}",
+                smooth_shading=True,
+                show_edges=False,
+            )
+        for d in pin_diams:
+            legend_entries.append([f"Pin holes  ∅{d:.1f} mm", _d2col[d]])
+        lat_c, h_lo, h_hi = _hole_stats(features.pin_holes)
+        pin_ctr = (lat_c + (h_lo + h_hi) * 0.5 * up_arr).tolist()
+        label_pts.append(pin_ctr)
+        label_texts.append(f"{len(features.pin_holes)} pin holes")
+
+    # ── 6. Mounting-plane indicator (yellow disc) ─────────────────────────────
+    all_holes = features.screw_holes + features.pin_holes
+    if all_holes:
+        lat_c, h_min, _h_max = _hole_stats(all_holes)
+        mount_height = h_min          # bottom-most hole opening ≈ mounting surface
+        mount_center = (lat_c + mount_height * up_arr).tolist()
+
+        all_pts  = np.array([[h.x, h.y, h.axis_z_top] for h in all_holes])
+        all_lat  = all_pts - (all_pts @ up_arr)[:, None] * up_arr
+        disc_r   = float(np.max(np.linalg.norm(all_lat - lat_c, axis=1))) * 1.35 + 5.0
+
+        # Two orthogonal directions in the mounting plane for pv.Plane sizing
+        _ref = (
+            np.array([1.0, 0.0, 0.0])
+            if abs(up_arr[0]) < 0.9
+            else np.array([0.0, 1.0, 0.0])
+        )
+        _t1 = np.cross(up_arr, _ref); _t1 /= np.linalg.norm(_t1)
+        _t2 = np.cross(up_arr, _t1);  _t2 /= np.linalg.norm(_t2)
+
+        mount_plane = pv.Plane(
+            center=mount_center,
+            direction=up_arr.tolist(),
+            i_size=disc_r * 2,
+            j_size=disc_r * 2,
+            i_resolution=1,
+            j_resolution=1,
+        )
+        pl.add_mesh(
+            mount_plane,
+            color="#ddcc00",
+            opacity=0.30,
+            name="mounting_plane",
+            show_edges=True,
+            edge_color="#aa9900",
+            line_width=1.0,
+        )
+        legend_entries.append(["Mounting plane", "#ddcc00"])
+        label_pts.append(mount_center)
+        label_texts.append("Mounting plane")
+
+    # ── 7. Point labels ────────────────────────────────────────────────────────
+    if label_pts:
+        pl.add_point_labels(
+            label_pts,
+            label_texts,
+            font_size=11,
+            point_size=5,
+            text_color="black",
+            point_color="black",
+            shape="rounded_rect",
+            shape_color="white",
+            shape_opacity=0.75,
+            always_visible=True,
+            render_points_as_spheres=True,
+        )
+
+    # ── 8. Legend ──────────────────────────────────────────────────────────────
+    if legend_entries:
+        pl.add_legend(
+            legend_entries,
+            bcolor="white",
+            border=True,
+            size=(0.25, 0.30),
+            loc="lower right",
+        )
+
+    # ── 9. Axes widget ─────────────────────────────────────────────────────────
+    # PyVista 0.48.x has an internal bug where label_color is passed twice when
+    # certain kwargs are combined — avoid that by using minimal arguments.
+    try:
+        pl.add_axes(line_width=3, xlabel="X", ylabel="Y", zlabel="Z")
+    except TypeError:
+        try:
+            pl.add_axes()
+        except Exception:
+            pass
+
+    # ── 10. Camera: isometric-ish view from above ──────────────────────────────
+    pl.reset_camera()
+    _view_dir = up_arr + 0.45 * np.array([0.60, 0.35, 0.25])
+    _view_dir /= np.linalg.norm(_view_dir)
+    _focal = np.array(pl.camera.focal_point)
+    _dist  = pl.camera.distance
+    pl.camera.position = (_focal + _view_dir * _dist).tolist()
+    pl.camera.up       = up_arr.tolist()
+    pl.reset_camera()
+
+    # ── 11. Screenshot / show ──────────────────────────────────────────────────
+    if screenshot:
+        LOGGER.info("visualize: saving screenshot → %s", screenshot)
+        pl.screenshot(screenshot, return_img=False)
+
+    if not off_screen:
+        pl.show()
+
+    return pl
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  __main__ — quick smoke-test on the OAM R2V1 8 mm module
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1017,6 +1399,7 @@ if __name__ == "__main__":
 
     _STP = "OAM_R2.0V1.0_ME_20230928/3D/OAM_R2V1_8MM.stp"
     _DBG = "data/debug/gpu_analysis_debug.stp"
+    _VIS = "--vis" in _sys.argv           # pass --vis to open the 3-D viewer
 
     result = analyze_gpu(_STP, debug=True, debug_step_out=_DBG)
     feat, dbg = result  # type: ignore[misc]
@@ -1054,3 +1437,19 @@ if __name__ == "__main__":
     print(f"  keep_out_solid volume   : {kp_vol:.1f} mm³")
     print(f"  Debug STEP              : {_DBG}")
     print("════════════════════════════════════════════════════════════")
+
+    if _VIS:
+        print()
+        print("Launching interactive 3-D visualizer …")
+        print("  • Left-drag   : rotate")
+        print("  • Scroll      : zoom")
+        print("  • Middle-drag : pan")
+        print("  • Q / Esc     : close window")
+        visualize_gpu_features(
+            feat,
+            shape=_STP,      # render assembly as translucent background
+            debug=dbg,
+        )
+    else:
+        print()
+        print("Tip: run with --vis to open the interactive 3-D visualizer.")
