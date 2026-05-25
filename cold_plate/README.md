@@ -277,7 +277,7 @@ class DieCandidate:
     score: float                     # composite score (higher = more likely die)
 ```
 
-`score = 0.4 × centrality + 0.3 × z_score + 0.3 × area_score`
+`score = 0.6 × centrality_score + 0.4 × z_score`
 
 Rank 0 (`die_candidates[0]`) is the face selected as the die top.
 
@@ -437,9 +437,8 @@ faces with:
 
 | Component | Weight | Meaning |
 |---|---|---|
-| `centrality_score` | 0.4 | `1 − dist_from_XY_centre / half_diag_XY` — favours faces near the centre of the module footprint |
-| `z_score` | 0.3 | `(z − z_min) / (z_max − z_min)` — favours faces higher up |
-| `area_score` | 0.3 | `area / max_area` — favours large faces |
+| `centrality_score` | 0.6 | `1 − dist_from_XY_centre / half_diag_XY` — favours faces near the centre of the module footprint |
+| `z_score` | 0.4 | `(z − z_min) / (z_max − z_min)` — favours faces higher up |
 
 The top 5 are returned; rank 0 is used as the die face.
 

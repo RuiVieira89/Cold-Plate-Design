@@ -260,8 +260,7 @@ def find_die_candidates(
     Scoring:
       centrality_score = 1 − clamp(dist_from_xy_centre / half_diag_xy, 0, 1)
       z_score          = clamp((z − z_min) / (z_max − z_min), 0, 1)
-      area_score       = clamp(area / max_area, 0, 1)
-      score            = 0.4·centrality + 0.3·z_score + 0.3·area_score
+      score            = 0.6·centrality_score + 0.4·z_score
     """
     xmin, ymin, zmin, xmax, ymax, zmax = aabb
     cx = (xmin + xmax) / 2.0
@@ -331,12 +330,10 @@ def find_die_candidates(
     z_vals = [c.z for c in raw]
     z_min_c, z_max_c = min(z_vals), max(z_vals)
     z_range = max(z_max_c - z_min_c, 1e-6)
-    max_area = max(c.area for c in raw)
 
     for c in raw:
-        z_sc   = min((c.z - z_min_c) / z_range, 1.0)
-        a_sc   = min(c.area / max_area, 1.0)
-        c.score = 0.4 * c.centrality_score + 0.3 * z_sc + 0.3 * a_sc
+        z_sc    = min((c.z - z_min_c) / z_range, 1.0)
+        c.score = 0.6 * c.centrality_score + 0.4 * z_sc
 
     raw.sort(key=lambda c: c.score, reverse=True)
     top = raw[:_MAX_DIE_CANDS]
