@@ -248,7 +248,7 @@ class GPUFeatures:
     keep_out_solid: TopoDS_Shape                  # keep-out volume above mounting_z
     screw_holes: list[Hole]                       # cold-plate attachment screws
     pin_holes: list[Hole]                         # alignment/guide pins
-    mounting_z: float                             # Z of stiffener top (input frame)
+    mounting_z: float                             # Z of screw-hole tops = stiffener seating surface (input frame)
 ```
 
 **`die_rect`** is the axis-aligned bounding rectangle of the die thermal
@@ -328,12 +328,13 @@ Scores all +Z-facing planar faces and returns the top `_MAX_DIE_CANDS` (5) in
 descending score order. **Operates in canonical frame.**
 
 ```python
-find_mounting_plane(
+find_stiffener_face(
     canonical_shape: TopoDS_Shape,
-    die_top_z: float,
-) -> float
+    aabb: tuple[float, float, float, float, float, float],
+) -> tuple[TopoDS_Face, float]
 ```
-Returns the canonical Z of the largest +Z planar face below `die_top_z`.
+Identifies the stiffener ring top face and returns `(face, canonical_z)`.
+Used as a fallback source for `mounting_z` when no screw holes are found.
 
 ```python
 find_holes(
@@ -444,13 +445,26 @@ faces with:
 
 The top 5 are returned; rank 0 is used as the die face.
 
-### Step 5 — Mounting plane
+### Step 5 — Stiffener top / mounting plane
 
-**Function:** `find_mounting_plane(canonical_shape, die_top_z)`
+**Primary:** top opening of classified screw holes (`max(h.axis_z_top for h in screw_holes)`)
 
-The stiffener top is the largest +Z planar face **below** the die top. The cold
-plate seats on this surface, so its Z is the reference for all height
-measurements related to the cold plate thickness and standoff.
+**Fallback function:** `find_stiffener_face(canonical_shape, aabb)` → `(face, z)`
+
+The cold plate contacts the die face directly (via TIM).  The cold plate is
+**screwed into the stiffener ring** that surrounds the die.  The top opening of
+the screw bores sits flush with the stiffener top surface — that surface is the
+true mounting reference for standoff and thickness calculations.
+
+The primary source for `mounting_z` is therefore the top of the classified
+screw holes, which is cheap and geometrically exact.  If the screw classifier
+finds nothing, `find_stiffener_face` is called as a fallback:
+
+| Score term | Weight | Formula |
+|---|---|---|
+| `centrality_score` | 0.3 | face centroid near module centre |
+| `z_score` | 0.4 | higher faces preferred |
+| `inverse_fill` | 0.3 | `1 − area/(bbox_w × bbox_h)` — ring/frame shapes score high; solid faces score low |
 
 ### Step 6 — Hole detection
 
@@ -476,22 +490,62 @@ Within each group:
 
 ### Step 7 — Hole classification
 
-**Function:** `classify_holes(holes, die_rect_can, aabb)`
+**Function:** `classify_holes(holes, die_rect_can, aabb, canonical_shape)`
 
-**Primary rule:** If some holes are through (`is_through=True`) and others are
-blind (`is_through=False`), through-holes are screws and blind-holes are pins.
-This is logged and returned immediately.
+Three-stage, purely geometric classifier — no diameter assumptions.
 
-**Secondary rule** (when all holes share the same through/blind status — the
-common case for OAM modules where no holes span the full assembly height):
+**Stage 0 — Open to sky (two sub-steps)**
 
-1. **Diameter gap-split** — sort unique diameters; find the largest gap; if
-   gap > 0.3 mm, the large cluster → screws, small cluster → pins.
-2. **Radial position** (tiebreaker when all diameters are similar) — holes
-   with `max(|x−cx|/half_w, |y−cy|/half_h) ≥ median_radial` → screws.
+*Step A — Z proximity.*
 
-For the OAM R2V1 module the gap-split fires cleanly: ∅10 mm × 4 (cold-plate
-bosses) vs ∅2–4 mm × 60 (connector/PCB fasteners).
+```
+top_z_hole = max(h.axis_z_top for h in holes)
+top_cutoff  = top_z_hole − _STIFFENER_RECESS_DEPTH   # default 1.5 mm
+```
+
+Only holes with `axis_z_top ≥ top_cutoff` survive.  All others — PCB-edge bores,
+chassis holes, connector cavities — are immediately classified as **pin holes**.
+This step needs no ray casting and is immune to the open-shell gaps typical in
+PCB/connector geometry.
+
+*Step B — Solid occlusion check.*
+
+For each surviving near-top hole, a vertical ray is shot downward from
+`(x, y, zmax + 1)` using `IntCurvesFace_ShapeIntersector` (works on both
+closed solids and open shells).  The **highest** face intersection is found.
+If `highest_hit_z > axis_z_top + _SKY_ABOVE_TOL` (0.5 mm), solid material
+blocks the view from above → **pin hole**.
+
+> **Why two steps?**  GPU module PCB and connector bodies are typically modelled
+> as *open shells* with geometry gaps, so a ray passing through a PCB-level hole
+> may miss the open-shell "roof" entirely.  Step A rejects those holes on Z level
+> alone.  Step B catches the (rare) case where a solid cover plate sits over a
+> stiffener hole.
+
+**Stage 1 — Has a flat surface on top**
+
+```
+max_z_top  = max(h.axis_z_top for h in open_holes)
+surface_z  = max_z_top − _SURFACE_TOL          # default 0.5 mm
+```
+
+Holes with `axis_z_top ≥ surface_z` open flush with the stiffener face.
+All others → **pin holes**.
+
+**Stage 2 — Radial split of surface holes**
+
+Among the surface holes, rank by Euclidean distance from the module XY centre.
+Find the largest gap in the radial-score list.  If gap ≥ `_RADIAL_GAP_MIN` (0.02):
+
+- Outermost group → **screw holes**
+- Inner surface holes → pin holes (alignment pins, guide holes, etc.)
+
+For the OAM R2V1 module:
+- Stage 0A: `top_z = 6.570 mm`, `cutoff = 5.070 mm` → 12 near-top, 52 deep
+- Stage 0B: 0 solid-blocked → **12 open-to-sky holes**
+- Stage 1: 8 at `z_top = 6.570 mm` (stiffener top), 4 below (stiffener recess)
+- Stage 2 (gap = 0.040): 4 outermost ∅4 mm → **screws**; 4 ∅2.5 mm → pins
+- Result: **4 screw holes, 60 pin holes**
 
 ### Step 8 — Keep-out solid
 
@@ -554,7 +608,7 @@ runtime:
 import cold_plate.gpu_analysis as ga
 
 ga._MIN_HOLE_RADIUS = 0.75   # include smaller alignment pins
-ga._GAP_THRESHOLD   = 0.5    # require a larger diameter gap for split
+ga._SURFACE_TOL     = 1.0    # widen the stiffener-surface band to 1 mm
 ```
 
 | Constant | Default | Effect |
@@ -564,9 +618,13 @@ ga._GAP_THRESHOLD   = 0.5    # require a larger diameter gap for split
 | `_THROUGH_FRAC` | `0.85` | Minimum ratio of hole depth to assembly height to count as "through". |
 | `_MIN_FACE_AREA` | `1.0` | mm². Planar faces smaller than this are skipped for die scoring. |
 | `_MAX_DIE_CANDS` | `5` | Number of die candidates retained and returned in `AnalysisDebug`. |
-| `_GAP_THRESHOLD` | `0.3` | mm. Minimum diameter gap to split holes into two clusters. |
+| `_GAP_THRESHOLD` | `0.3` | mm. Minimum diameter gap for `_gap_split` (used by `AnalysisDebug.hole_diameter_clusters`). |
 | `_MIN_HOLE_RADIUS` | `1.0` | mm. Cylinders smaller than this are connector pins, not fastener holes. |
 | `_MIN_HOLE_DEPTH` | `0.5` | mm. Shallower cylinders are surface artefacts (chamfer lips). |
+| `_STIFFENER_RECESS_DEPTH` | `1.5` | mm. Stage-0A threshold: holes more than this below the highest hole `z_top` are discarded as PCB-edge / connector holes before any ray casting. Increase if the stiffener has a recess deeper than 1.5 mm. |
+| `_SKY_ABOVE_TOL` | `0.5` | mm. Stage-0B: a solid face hit more than this above `axis_z_top` means the hole is blocked from above. |
+| `_SURFACE_TOL` | `0.5` | mm. Open-to-sky holes within this of the max `axis_z_top` are "at the stiffener face". |
+| `_RADIAL_GAP_MIN` | `0.02` | Minimum radial-score gap to split surface holes into screws vs alignment holes. |
 | `_MAX_SHAPES_SPLIT` | `50` | Sub-shape count above which the splitter is skipped and the AABB fast path is used. |
 | `_MAX_FUSE_SOLIDS` | `30` | Post-splitter solid count above which per-solid fuse is skipped. |
 

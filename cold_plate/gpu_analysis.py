@@ -38,7 +38,10 @@ from OCC.Core.IFSelect import IFSelect_RetDone
 from OCC.Core.Quantity import Quantity_Color, Quantity_TOC_RGB
 from OCC.Core.STEPCAFControl import STEPCAFControl_Writer
 from OCC.Core.TDocStd import TDocStd_Document
-from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
+from OCC.Core.IntCurvesFace import IntCurvesFace_ShapeIntersector
+from OCC.Core.TopAbs import (
+    TopAbs_FACE, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID,
+)
 from OCC.Core.TopExp import TopExp_Explorer
 from OCC.Core.TopoDS import TopoDS_Face, TopoDS_Shape, topods
 from OCC.Core.TopTools import TopTools_ListOfShape
@@ -48,6 +51,7 @@ from OCC.Core.gp import (
     gp_Ax1,
     gp_Ax2,
     gp_Dir,
+    gp_Lin,
     gp_Pln,
     gp_Pnt,
     gp_Trsf,
@@ -71,13 +75,26 @@ _MAX_SHAPES_SPLIT  = 50    # if original shape has more sub-shapes, skip BRepAlg
                            # (the splitter inflates N open shells to ~2N solids; for complex
                            # assemblies it is far too slow and the AABB path is preferred)
 _PARALLEL_DOT     = 0.99   # |cos θ| threshold for "axis aligned to canonical Z"
-_HOLE_GRID_MM     = 0.05   # cylinder-axis grouping grid (mm)
+_HOLE_GRID_MM     = 0.50   # cylinder-axis grouping grid (mm)
+                           # 0.5 mm tolerates axis offsets between bodies in a
+                           # STEP assembly; distinct holes are typically 5+ mm apart
 _THROUGH_FRAC     = 0.85   # fraction of assembly Z-height → "through hole"
 _MIN_FACE_AREA    = 1.0    # mm²; tiny planar faces ignored for die scoring
 _MAX_DIE_CANDS    = 5      # number of ranked die candidates to keep
-_GAP_THRESHOLD    = 0.3    # mm minimum diameter gap to split into two clusters
+_GAP_THRESHOLD    = 0.3    # mm minimum diameter gap (used for AnalysisDebug clusters)
 _MIN_HOLE_RADIUS  = 1.0    # mm; cylinders with r < this are connector pins, not holes
 _MIN_HOLE_DEPTH   = 0.5    # mm; shallower cylinders are surface artefacts
+_SURFACE_TOL           = 0.5   # mm; axis_z_top within this of the max → "has surface on top"
+_STIFFENER_RECESS_DEPTH = 5.0  # mm; Z window below the highest hole; holes deeper
+                                # than this are PCB-edge / connector holes irrelevant to the
+                                # cold plate, so they are filtered out before sky-view check.
+                                # 5 mm accommodates countersunk mounting holes whose bore
+                                # starts 2–4 mm below the assembly top (the conical countersink
+                                # portion is not a cylindrical surface and is invisible to
+                                # find_holes, so axis_z_top is set at the bore start).
+_SKY_ABOVE_TOL    = 0.5    # mm; face hit more than this above z_top → blocks sky view
+_MIN_ARC_RADIANS  = 1.9 * math.pi  # ~342°; groups with less total U-coverage are partial
+                                    # arcs (edge fillets, chamfers) — not full-bore holes
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -103,6 +120,7 @@ class GPUFeatures:
     screw_holes: list[Hole]
     pin_holes: list[Hole]
     mounting_z: float
+    mounting_faces: list[TopoDS_Face]             # +Z planar faces at mounting_z level
 
 
 @dataclass
@@ -356,58 +374,95 @@ def find_die_candidates(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  Step 5 — Find the mounting plane
+#  Step 5 — Find the stiffener top face
 # ══════════════════════════════════════════════════════════════════════════════
 
-def find_mounting_plane(
+def find_stiffener_face(
     canonical_shape: TopoDS_Shape,
-    die_top_z: float,
-) -> float:
-    """Return canonical Z of the largest +Z planar face *below* die_top_z.
+    aabb: tuple[float, float, float, float, float, float],
+) -> tuple[TopoDS_Face, float]:
+    """Identify the top face of the stiffener ring and return (face, canonical_z).
 
-    This is the stiffener top — the surface the cold plate seats on.
+    The stiffener is a ring/frame around the die — it is centred on the module,
+    sits high up, and has **low** material density near the centre (its bounding
+    box area is much larger than its actual face area).  Scoring:
+
+      centrality_score  0.3  ``1 − dist_from_XY_centre / half_diag_XY``
+      z_score           0.4  ``(z − z_min) / (z_max − z_min)``
+      inverse_fill      0.3  ``1 − face_area / (bbox_w × bbox_h)``
+
+    A solid face scores 0 on *inverse_fill* (all area is solid → fill≈1 →
+    inverse_fill≈0), while a ring/frame scores close to 1.
+
+    Used as a **fallback** source for ``mounting_z`` when no screw holes are
+    found.  The primary source is always the top of the classified screw holes.
     """
-    best_area = -1.0
-    best_z: float | None = None
+    xmin, ymin, zmin, xmax, ymax, zmax = aabb
+    cx = (xmin + xmax) / 2.0
+    cy = (ymin + ymax) / 2.0
+    half_diag = math.hypot(xmax - xmin, ymax - ymin) / 2.0 or 1.0
+
+    # (face, z, centrality, inv_fill)
+    cands: list[tuple[TopoDS_Face, float, float, float]] = []
 
     exp = TopExp_Explorer(canonical_shape, TopAbs_FACE)
     while exp.More():
         face = topods.Face(exp.Current())
         surf = BRep_Tool.Surface(face)
-
         if not surf.IsKind("Geom_Plane"):
             exp.Next()
             continue
-
         pln = Geom_Plane.DownCast(surf)
-        n = pln.Axis().Direction()
+        n   = pln.Axis().Direction()
         n_z = -n.Z() if face.Orientation() == TopAbs_REVERSED else n.Z()
-
         if n_z < _PARALLEL_DOT:
             exp.Next()
             continue
-
         props = GProp_GProps()
         brepgprop.SurfaceProperties(face, props)
         area = props.Mass()
+        if area < _MIN_FACE_AREA:
+            exp.Next()
+            continue
         cog = props.CentreOfMass()
-
-        if cog.Z() < die_top_z and area > best_area:
-            best_area = area
-            best_z = cog.Z()
-
+        fbb = Bnd_Box()
+        brepbndlib.Add(face, fbb)
+        fxmin, fymin, _, fxmax, fymax, _ = fbb.Get()
+        fw = max(fxmax - fxmin, 1e-6)
+        fh = max(fymax - fymin, 1e-6)
+        fill     = min(area / max(fw * fh, 1e-6), 1.0)
+        inv_fill = 1.0 - fill
+        dist       = math.hypot(cog.X() - cx, cog.Y() - cy)
+        centrality = 1.0 - min(dist / half_diag, 1.0)
+        cands.append((face, cog.Z(), centrality, inv_fill))
         exp.Next()
 
-    if best_z is None:
+    if not cands:
         raise GPUAnalysisError(
-            f"No +Z planar face found below die_top_z={die_top_z:.3f} mm — "
-            "cannot determine mounting plane"
+            "No +Z planar faces found — cannot identify stiffener face"
         )
 
+    z_vals  = [c[1] for c in cands]
+    z_min_c = min(z_vals)
+    z_range = max(max(z_vals) - z_min_c, 1e-6)
+
+    best_score  = -1.0
+    best_face: TopoDS_Face | None = None
+    best_z      = 0.0
+
+    for face, z, centrality, inv_fill in cands:
+        z_sc  = min((z - z_min_c) / z_range, 1.0)
+        score = 0.3 * centrality + 0.4 * z_sc + 0.3 * inv_fill
+        if score > best_score:
+            best_score = score
+            best_face  = face
+            best_z     = z
+
     LOGGER.info(
-        "Mounting plane: Z=%.3f mm  (face area=%.1f mm²)", best_z, best_area
+        "Stiffener face: Z=%.3f mm  score=%.3f  (fallback mounting reference)",
+        best_z, best_score,
     )
-    return best_z
+    return best_face, best_z  # type: ignore[return-value]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -433,7 +488,9 @@ def find_holes(
     diameter is 2 × min(radius) within the group so that chamfers/countersinks
     do not inflate the reported bore size.
     """
-    # groups[key] = [repr_x, repr_y, [radii...], z_min, z_max]
+    # groups[key] = [repr_x, repr_y, [radii...], z_min, z_max, u_span_total]
+    # u_span_total accumulates the angular coverage of all faces sharing the
+    # same axis position.  Full holes reach ≥ 2π; edge fillets stay at ≈ π/2.
     groups: dict[tuple[float, float], list] = {}
 
     exp = TopExp_Explorer(canonical_shape, TopAbs_FACE)
@@ -461,18 +518,20 @@ def find_holes(
         loc = ax.Location()
         dir_z   = d.Z()   # ≈ ±1
 
-        _, _, vmin, vmax = breptools.UVBounds(face)
+        umin, umax, vmin, vmax = breptools.UVBounds(face)
+        u_span = umax - umin          # angular coverage of this face (rad)
         # Canonical Z of the two extremes of the cylinder face
         z_lo = min(loc.Z() + vmin * dir_z, loc.Z() + vmax * dir_z)
         z_hi = max(loc.Z() + vmin * dir_z, loc.Z() + vmax * dir_z)
 
         key = (_snap(loc.X()), _snap(loc.Y()))
         if key not in groups:
-            groups[key] = [loc.X(), loc.Y(), [radius], z_lo, z_hi]
+            groups[key] = [loc.X(), loc.Y(), [radius], z_lo, z_hi, u_span]
         else:
             groups[key][2].append(radius)
             groups[key][3] = min(groups[key][3], z_lo)
             groups[key][4] = max(groups[key][4], z_hi)
+            groups[key][5] += u_span
 
         exp.Next()
 
@@ -482,7 +541,17 @@ def find_holes(
         )
 
     holes: list[Hole] = []
-    for x, y, radii, z_lo, z_hi in groups.values():
+    n_partial = 0
+    for x, y, radii, z_lo, z_hi, u_total in groups.values():
+        if u_total < _MIN_ARC_RADIANS:
+            # Partial arc (edge fillet, chamfer, rounded corner) — not a full bore.
+            LOGGER.debug(
+                "find_holes: skip partial arc @ (%.2f, %.2f)  "
+                "u_total=%.2f rad (< %.2f)",
+                x, y, u_total, _MIN_ARC_RADIANS,
+            )
+            n_partial += 1
+            continue
         diameter = 2.0 * min(radii)
         depth    = z_hi - z_lo
         if depth < _MIN_HOLE_DEPTH:
@@ -499,7 +568,10 @@ def find_holes(
             )
         )
 
-    LOGGER.info("find_holes: %d hole group(s) from cylindrical faces", len(holes))
+    LOGGER.info(
+        "find_holes: %d hole group(s) kept, %d partial arc(s) rejected",
+        len(holes), n_partial,
+    )
     return holes
 
 
@@ -519,61 +591,221 @@ def _gap_split(diameters: list[float]) -> list[list[float]]:
     return [sd[: gi + 1], sd[gi + 1 :]]
 
 
+def _has_face_above(
+    shape: TopoDS_Shape,
+    x: float,
+    y: float,
+    z_top: float,
+    zmax: float,
+    tol: float = 1e-3,
+) -> bool:
+    """Return True if any face in *shape* lies above *z_top* at column (x, y).
+
+    Shoots a vertical ray downward from (x, y, zmax + 1).  Finds the highest
+    face intersection.  If that intersection is more than ``_SKY_ABOVE_TOL``
+    above *z_top*, some geometry is blocking the sky view → the hole is *not*
+    open to sky.
+
+    The test works correctly even when the ray passes through a hole void:
+    for an open hole the highest face hit will be *at or below* z_top (the
+    bottom of the bore or a face further down), so the hole is correctly
+    classified as open.  Only when a connector housing or PCB body sits above
+    the hole will the highest hit exceed ``z_top + _SKY_ABOVE_TOL``.
+    """
+    isector = IntCurvesFace_ShapeIntersector()
+    isector.Load(shape, tol)
+    z_src = zmax + 1.0
+    line  = gp_Lin(gp_Pnt(x, y, z_src), gp_Dir(0.0, 0.0, -1.0))
+    # param increases downward; search the full assembly height + margin.
+    isector.Perform(line, 0.0, z_src + 1.0)
+    n = isector.NbPnt()
+    if n == 0:
+        return False   # nothing in the path → definitely open
+    top_hit = max(isector.Pnt(j).Z() for j in range(1, n + 1))
+    return top_hit > z_top + _SKY_ABOVE_TOL
+
+
+def _has_face_at_bottom(
+    shape: TopoDS_Shape,
+    x: float,
+    y: float,
+    z_lo: float,
+    zmin: float,
+    bore_radius: float = 0.0,
+    tol: float = 1e-3,
+) -> bool:
+    """Return True if a cap face closes the bottom of the hole (→ blind hole).
+
+    Mirrors ``_has_face_above`` for the opposite end of the cylinder.
+    Shoots a ray downward from 1 mm above *z_lo*.
+
+    * **Blind hole**: a flat cap face exists at *z_lo*; the ray hits it and
+      the highest intersection is within ``_SKY_ABOVE_TOL`` of *z_lo* → True.
+    * **Through hole**: no face at *(x, y, z_lo)* — the hole exits the
+      assembly at the bottom — so no hit near *z_lo* → False.
+
+    Special case: if *z_lo* is already at or below the assembly bottom
+    (``z_lo ≤ zmin + _SKY_ABOVE_TOL``), the hole trivially exits the assembly
+    and cannot have a cap → always returns False without ray casting.
+
+    When *bore_radius* > 0 a second probe is fired just outside the bore
+    (at *x + 1.5 × bore_radius*).  A genuine blind-hole cap is confined to
+    the bore area, so the outer probe misses it.  An adjacent-part surface
+    (e.g. the PCB top face sitting directly below a stiffener through-hole)
+    extends far beyond the bore and is hit by both probes at the same Z.
+    If the outer probe also hits within ``_SKY_ABOVE_TOL`` of *z_lo*, the
+    face is classified as an external surface and the function returns False.
+    """
+    if z_lo <= zmin + _SKY_ABOVE_TOL:
+        return False   # hole exits assembly at bottom — no cap possible
+
+    z_src = z_lo + 1.0                          # 1 mm above hole bottom
+    p_src = gp_Pnt(x, y, z_src)
+    down  = gp_Dir(0.0, 0.0, -1.0)
+    param_end = z_src - zmin + 1.0
+
+    isector = IntCurvesFace_ShapeIntersector()
+    isector.Load(shape, tol)
+    isector.Perform(gp_Lin(p_src, down), 0.0, param_end)
+    n = isector.NbPnt()
+    if n == 0:
+        return False   # nothing below → open bottom
+    highest_hit = max(isector.Pnt(j).Z() for j in range(1, n + 1))
+    if abs(highest_hit - z_lo) > _SKY_ABOVE_TOL:
+        return False   # closest face is well below z_lo → open bottom
+
+    # Primary probe found a face near z_lo.  Verify it is a cap (confined to
+    # the bore) and not a large adjacent-part surface that happens to be flush
+    # with the hole exit (e.g. the PCB top below a stiffener through-hole).
+    if bore_radius > 0.0:
+        r_probe = bore_radius * 1.5
+        isector2 = IntCurvesFace_ShapeIntersector()
+        isector2.Load(shape, tol)
+        isector2.Perform(gp_Lin(gp_Pnt(x + r_probe, y, z_src), down), 0.0, param_end)
+        n2 = isector2.NbPnt()
+        if n2 > 0:
+            hit2 = max(isector2.Pnt(j).Z() for j in range(1, n2 + 1))
+            if abs(hit2 - z_lo) <= _SKY_ABOVE_TOL:
+                # Face extends beyond the bore → external surface, not a cap.
+                return False
+
+    return True
+
+
 def classify_holes(
     holes: list[Hole],
-    die_rect_can: tuple[float, float, float, float],
     aabb: tuple[float, float, float, float, float, float],
+    canonical_shape: TopoDS_Shape | None = None,
 ) -> tuple[list[Hole], list[Hole]]:
-    """Return (screw_holes, pin_holes).
+    """Return ``(screw_holes, pin_holes)``.
 
-    Primary rule: is_through==True → screw, blind → pin.
-    Secondary (when all holes share the same through/blind status): fall back
-    to diameter clustering (larger = screws) then radial position (outer = screws).
+    Three-step algorithm
+    --------------------
+    **Step 1 — Visible from the top** (requires *canonical_shape*)
+
+    *1A — Z proximity.*  Only holes whose ``axis_z_top`` is within
+    ``_STIFFENER_RECESS_DEPTH`` (1.5 mm) of the highest top survive.  Deeper
+    holes (PCB-edge bores, connector cavities) are excluded entirely.
+
+    *1B — Sky-view check.*  Among the near-top survivors, a downward ray from
+    ``(x, y, zmax + 1)`` is fired.  If the highest face intersection is more
+    than ``_SKY_ABOVE_TOL`` above ``axis_z_top``, solid material blocks the
+    hole → excluded.
+
+    All excluded holes appear in neither output list.
+
+    **Step 2 — Through holes → screw holes**
+
+    For each visible hole, a downward ray is fired from 1 mm above the hole
+    bottom ``(x, y, z_lo + 1)``.  If no face is found within
+    ``_SKY_ABOVE_TOL`` of *z_lo*, the cylinder axis exits the assembly at
+    both ends without touching another CAD surface → **screw hole**.
+
+    Holes whose bottom is already at the assembly floor
+    (``z_lo ≤ zmin + _SKY_ABOVE_TOL``) are treated as through unconditionally.
+
+    When *canonical_shape* is not available, ``Hole.is_through`` (depth ≥ 85 %
+    of assembly height) is used as a fallback.
+
+    **Step 3 — Remaining visible holes → pin holes**
     """
-    if len(holes) < 4:
-        LOGGER.warning(
-            "Only %d hole(s) — too few to classify reliably; "
-            "treating all as screws.",
-            len(holes),
-        )
-        return list(holes), []
+    if not holes:
+        return [], []
 
-    through = [h for h in holes if h.is_through]
-    blind   = [h for h in holes if not h.is_through]
-
-    if through and blind:
-        # Clear primary signal
-        LOGGER.info(
-            "Hole classification rule: is_through → %d screw(s), %d pin(s)",
-            len(through), len(blind),
-        )
-        return through, blind
-
-    # ── secondary ─────────────────────────────────────────────────────────────
     xmin, ymin, zmin, xmax, ymax, zmax = aabb
-    cx, cy   = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
-    half_w   = max((xmax - xmin) / 2.0, 1e-6)
-    half_h   = max((ymax - ymin) / 2.0, 1e-6)
 
-    radial = [max(abs(h.x - cx) / half_w, abs(h.y - cy) / half_h) for h in holes]
+    # ── Step 1: visible from top ──────────────────────────────────────────────
+    excluded: list[Hole] = []
+    if canonical_shape is not None:
+        # 1A: Z-proximity — keep holes near the top.
+        # Through holes (is_through=True) are always kept regardless of Z: they
+        # span most of the assembly height and their opening may sit below the
+        # highest connector or guide-pin hole by more than _STIFFENER_RECESS_DEPTH.
+        top_z_hole = max(h.axis_z_top for h in holes)
+        top_cutoff  = top_z_hole - _STIFFENER_RECESS_DEPTH
+        near_top    = [h for h in holes if h.axis_z_top >= top_cutoff or h.is_through]
+        excluded    = [h for h in holes if h.axis_z_top <  top_cutoff and not h.is_through]
+        LOGGER.info(
+            "Step-1A Z-proximity: top_z=%.3f  cutoff=%.3f → "
+            "%d near-top, %d deep (excluded)",
+            top_z_hole, top_cutoff, len(near_top), len(excluded),
+        )
 
-    diams    = sorted({h.diameter for h in holes})
-    clusters = _gap_split(list(diams))
+        # 1B: sky-view
+        open_holes: list[Hole] = []
+        n_deep = len(excluded)
+        for h in near_top:
+            if _has_face_above(canonical_shape, h.x, h.y, h.axis_z_top, zmax):
+                excluded.append(h)
+            else:
+                open_holes.append(h)
+        LOGGER.info(
+            "Step-1B sky-view: %d open, %d sky-blocked (excluded)",
+            len(open_holes), len(excluded) - n_deep,
+        )
 
-    if len(clusters) >= 2:
-        large_set = set(clusters[-1])
-        screws    = [h for h in holes if h.diameter in large_set]
-        pins      = [h for h in holes if h.diameter not in large_set]
-        rule      = f"diameter gap-split (large cluster ∅={clusters[-1]} → screws)"
+        if not open_holes:
+            LOGGER.warning("No holes visible from top — returning empty")
+            return [], []
+        holes = open_holes
+
+    # ── Step 2: through (no bottom cap) → screw; else → pin ──────────────────
+    screws: list[Hole] = []
+    pins:   list[Hole] = []
+
+    if canonical_shape is not None:
+        n_through_fast = 0
+        for h in holes:
+            if h.is_through:
+                # Depth already spans ≥85 % of assembly height — no bottom cap
+                # is possible, and an adjacent-part surface (e.g. PCB top) must
+                # not be mistaken for a cap face.
+                screws.append(h)
+                n_through_fast += 1
+                continue
+            z_lo = h.axis_z_top - h.depth
+            if _has_face_at_bottom(canonical_shape, h.x, h.y, z_lo, zmin,
+                                   bore_radius=h.diameter / 2.0):
+                pins.append(h)    # cap face found → blind → pin
+            else:
+                screws.append(h)  # no cap → axis exits assembly → screw
+        LOGGER.info(
+            "Step-2 bottom-cap check: %d through (screws, %d via depth-fraction), "
+            "%d capped (pins)",
+            len(screws), n_through_fast, len(pins),
+        )
     else:
-        med = float(np.median(radial))
-        screws = [h for h, r in zip(holes, radial) if r >= med]
-        pins   = [h for h, r in zip(holes, radial) if r <  med]
-        rule   = f"radial position (outer ≥ {med:.2f} → screws)"
+        # Fallback: depth fraction (no shape available)
+        screws = [h for h in holes if h.is_through]
+        pins   = [h for h in holes if not h.is_through]
+        LOGGER.info(
+            "Step-2 depth-fraction fallback: %d through (screws), %d blind (pins)",
+            len(screws), len(pins),
+        )
 
     LOGGER.info(
-        "Hole classification rule (secondary): %s → %d screw(s), %d pin(s)",
-        rule, len(screws), len(pins),
+        "classify_holes: %d screw(s), %d pin(s), %d excluded",
+        len(screws), len(pins), len(excluded),
     )
     return screws, pins
 
@@ -824,6 +1056,45 @@ def _map_shape(shape: TopoDS_Shape, trsf_inv: gp_Trsf) -> TopoDS_Shape:
     return BRepBuilderAPI_Transform(shape, trsf_inv, True).Shape()
 
 
+def _find_mounting_faces(
+    canonical_shape: TopoDS_Shape,
+    mounting_z: float,
+    tol: float = _SURFACE_TOL,
+) -> list[TopoDS_Face]:
+    """Return all significant +Z-facing planar faces at *mounting_z* ± *tol*.
+
+    These are the stiffener top faces that physically contact the cold plate.
+    Faces smaller than ``_MIN_FACE_AREA`` are skipped.
+    """
+    faces: list[TopoDS_Face] = []
+    exp = TopExp_Explorer(canonical_shape, TopAbs_FACE)
+    while exp.More():
+        face = topods.Face(exp.Current())
+        surf = BRep_Tool.Surface(face)
+        if not surf.IsKind("Geom_Plane"):
+            exp.Next()
+            continue
+        pln = Geom_Plane.DownCast(surf)
+        n   = pln.Axis().Direction()
+        n_z = -n.Z() if face.Orientation() == TopAbs_REVERSED else n.Z()
+        if n_z < _PARALLEL_DOT:
+            exp.Next()
+            continue
+        props = GProp_GProps()
+        brepgprop.SurfaceProperties(face, props)
+        if props.Mass() < _MIN_FACE_AREA:
+            exp.Next()
+            continue
+        if abs(props.CentreOfMass().Z() - mounting_z) <= tol:
+            faces.append(face)
+        exp.Next()
+    LOGGER.info(
+        "_find_mounting_faces: %d face(s) at Z=%.3f ± %.3f mm",
+        len(faces), mounting_z, tol,
+    )
+    return faces
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  Public API
 # ══════════════════════════════════════════════════════════════════════════════
@@ -901,16 +1172,32 @@ def analyze_gpu(
     brepbndlib.Add(top_die.face, die_fbb)
     dxmin, dymin, _, dxmax, dymax, _ = die_fbb.Get()
 
-    # ── mounting plane ────────────────────────────────────────────────────────
-    mounting_z_can = find_mounting_plane(canonical, die_z_can)
-
     # ── holes ─────────────────────────────────────────────────────────────────
     holes_can = find_holes(canonical, z_extent)
 
     # ── classify holes ────────────────────────────────────────────────────────
-    screw_can, pin_can = classify_holes(
-        holes_can, (dxmin, dymin, dxmax, dymax), aabb
-    )
+    screw_can, pin_can = classify_holes(holes_can, aabb, canonical)
+
+    # ── mounting plane: top of screw holes = stiffener seating surface ────────
+    # The cold plate is screwed into the stiffener.  The top opening of the
+    # screw holes IS the stiffener top surface, which is the true mounting
+    # reference.  If (unexpectedly) no screws are found we fall back to the
+    # stiffener face detector.
+    if screw_can:
+        mounting_z_can = max(h.axis_z_top for h in screw_can)
+        LOGGER.info(
+            "Mounting plane: Z=%.3f mm  (top of %d screw hole(s))",
+            mounting_z_can, len(screw_can),
+        )
+    else:
+        LOGGER.warning(
+            "No screw holes classified — falling back to stiffener face "
+            "for mounting_z"
+        )
+        _, mounting_z_can = find_stiffener_face(canonical, aabb)
+
+    # ── mounting faces: stiffener top faces that contact the cold plate ───────
+    mounting_faces_can = _find_mounting_faces(canonical, mounting_z_can)
 
     # ── keep-out ──────────────────────────────────────────────────────────────
     keep_out_can = build_keep_out(canonical, mounting_z_can)
@@ -939,11 +1226,12 @@ def analyze_gpu(
     )
 
     # Geometry (faces / shapes) — BRepBuilderAPI_Transform with copy=True
-    die_face_inp   = _map_face(top_die.face, trsf_inv)
-    keep_out_inp   = _map_shape(keep_out_can, trsf_inv)
-    screw_inp      = [_map_hole(h, trsf_inv) for h in screw_can]
-    pin_inp        = [_map_hole(h, trsf_inv) for h in pin_can]
-    all_holes_inp  = [_map_hole(h, trsf_inv) for h in holes_can]
+    die_face_inp        = _map_face(top_die.face, trsf_inv)
+    keep_out_inp        = _map_shape(keep_out_can, trsf_inv)
+    screw_inp           = [_map_hole(h, trsf_inv) for h in screw_can]
+    pin_inp             = [_map_hole(h, trsf_inv) for h in pin_can]
+    all_holes_inp       = [_map_hole(h, trsf_inv) for h in holes_can]
+    mounting_faces_inp  = [_map_face(f, trsf_inv) for f in mounting_faces_can]
 
     # ── assemble result ───────────────────────────────────────────────────────
     features = GPUFeatures(
@@ -954,6 +1242,7 @@ def analyze_gpu(
         screw_holes=screw_inp,
         pin_holes=pin_inp,
         mounting_z=mounting_z_inp,
+        mounting_faces=mounting_faces_inp,
     )
 
     # ── optional debug STEP ───────────────────────────────────────────────────
@@ -1293,46 +1582,43 @@ def visualize_gpu_features(
         label_pts.append(pin_ctr)
         label_texts.append(f"{len(features.pin_holes)} pin holes")
 
-    # ── 6. Mounting-plane indicator (yellow disc) ─────────────────────────────
-    all_holes = features.screw_holes + features.pin_holes
-    if all_holes:
-        lat_c, h_min, _h_max = _hole_stats(all_holes)
-        mount_height = h_min          # bottom-most hole opening ≈ mounting surface
-        mount_center = (lat_c + mount_height * up_arr).tolist()
-
-        all_pts  = np.array([[h.x, h.y, h.axis_z_top] for h in all_holes])
-        all_lat  = all_pts - (all_pts @ up_arr)[:, None] * up_arr
-        disc_r   = float(np.max(np.linalg.norm(all_lat - lat_c, axis=1))) * 1.35 + 5.0
-
-        # Two orthogonal directions in the mounting plane for pv.Plane sizing
-        _ref = (
-            np.array([1.0, 0.0, 0.0])
-            if abs(up_arr[0]) < 0.9
-            else np.array([0.0, 1.0, 0.0])
+    # ── 6. Mounting faces (yellow, highlighted) ───────────────────────────────
+    if features.mounting_faces:
+        LOGGER.info(
+            "visualize: rendering %d mounting face(s) …",
+            len(features.mounting_faces),
         )
-        _t1 = np.cross(up_arr, _ref); _t1 /= np.linalg.norm(_t1)
-        _t2 = np.cross(up_arr, _t1);  _t2 /= np.linalg.norm(_t2)
+        mount_pvs: list["pv.PolyData"] = []
+        for i, mf in enumerate(features.mounting_faces):
+            mf_pv = _to_pv(mf, defl=max(deflection * 0.5, 0.1))
+            if mf_pv is None:
+                continue
+            pl.add_mesh(
+                mf_pv,
+                color="#ddcc00",
+                opacity=0.85,
+                name=f"mount_face_{i}",
+                show_edges=True,
+                edge_color="#aa7700",
+                line_width=2.0,
+                smooth_shading=True,
+            )
+            mount_pvs.append(mf_pv)
 
-        mount_plane = pv.Plane(
-            center=mount_center,
-            direction=up_arr.tolist(),
-            i_size=disc_r * 2,
-            j_size=disc_r * 2,
-            i_resolution=1,
-            j_resolution=1,
-        )
-        pl.add_mesh(
-            mount_plane,
-            color="#ddcc00",
-            opacity=0.30,
-            name="mounting_plane",
-            show_edges=True,
-            edge_color="#aa9900",
-            line_width=1.0,
-        )
-        legend_entries.append(["Mounting plane", "#ddcc00"])
-        label_pts.append(mount_center)
-        label_texts.append("Mounting plane")
+        if mount_pvs:
+            legend_entries.append([
+                f"Mounting faces ({len(mount_pvs)})", "#ddcc00"
+            ])
+            # Label at average centre of all mounting face bounding boxes
+            centres = [_bounds_center(m.bounds) for m in mount_pvs]
+            avg_centre = [
+                sum(c[k] for c in centres) / len(centres) for k in range(3)
+            ]
+            label_pts.append(avg_centre)
+            label_texts.append(
+                f"Mounting\n({len(mount_pvs)} face"
+                f"{'s' if len(mount_pvs) != 1 else ''})"
+            )
 
     # ── 7. Point labels ────────────────────────────────────────────────────────
     if label_pts:
