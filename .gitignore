@@ -97,3 +97,5 @@ data/CAD_generated
 *.pdf
 *.PDF
 *.png
+
+zz_*
